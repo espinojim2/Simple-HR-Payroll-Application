@@ -1,0 +1,584 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>HR & Payroll Management System</title>
+    <!-- Load Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Load Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <style>
+        /* Custom styles for appearance */
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f3f4f6; /* Lighter background for contrast */
+        }
+        /* Custom modal overlay to ensure it's on top */
+        #custom-modal-backdrop {
+            z-index: 1000;
+        }
+        /* Style for the main content area to avoid horizontal overflow on small screens */
+        .overflow-x-auto {
+            -webkit-overflow-scrolling: touch;
+        }
+    </style>
+    <!-- Firebase SDKs for HTML -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, collection, onSnapshot, doc, addDoc, deleteDoc, serverTimestamp, updateDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Global variables provided by the environment
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-hr-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        // Global state and Firebase references
+        let db;
+        let auth;
+        let userId = null;
+        let isLoading = true;
+        let employees = [];
+        let payrollHistory = [];
+        let currentPage = 'employees';
+        let error = null;
+
+        // State for the employee form modal
+        let isModalOpen = false;
+        let editingEmployee = null; // null for add, object for edit
+
+        // --- Utility Functions ---
+
+        const formatCurrency = (amount) => {
+            return new Intl.NumberFormat('en-US', {
+                style: 'currency',
+                currency: 'USD',
+                minimumFractionDigits: 0,
+                maximumFractionDigits: 0
+            }).format(amount);
+        };
+
+        // --- Custom Modal/Dialog Functions ---
+
+        const renderModal = (title, content, actionsHtml) => {
+            const modalHtml = `
+                <div id="custom-modal-backdrop" class="fixed inset-0 bg-gray-900 bg-opacity-75 flex items-center justify-center p-4">
+                    <div class="bg-white rounded-xl shadow-2xl w-full max-w-lg p-8 transform transition-all">
+                        <h2 class="text-2xl font-bold mb-4 text-indigo-700">${title}</h2>
+                        <div class="mb-6 text-gray-700">${content}</div>
+                        <div class="flex justify-end space-x-3 pt-4">${actionsHtml}</div>
+                    </div>
+                </div>
+            `;
+            document.body.insertAdjacentHTML('beforeend', modalHtml);
+            isModalOpen = true;
+        };
+
+        const closeModal = () => {
+            const backdrop = document.getElementById('custom-modal-backdrop');
+            if (backdrop) {
+                backdrop.remove();
+            }
+            isModalOpen = false;
+            // Also close the employee form if it was open
+            renderUI();
+        };
+
+        const showAlert = (message) => {
+            const actions = `
+                <button onclick="window.closeModal()" class="px-6 py-2 bg-indigo-600 text-white font-semibold rounded-lg hover:bg-indigo-700 transition duration-150 shadow-lg">OK</button>
+            `;
+            renderModal("Notification", `<p>${message}</p>`, actions);
+        };
+
+        window.showConfirm = (message, onConfirmCallback) => {
+            const actions = `
+                <button onclick="window.closeModal()" class="px-6 py-2 border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-100 transition duration-150 shadow-md">Cancel</button>
+                <button id="confirm-ok-btn" class="px-6 py-2 bg-red-600 text-white font-semibold rounded-lg hover:bg-red-700 transition duration-150 shadow-lg">Confirm</button>
+            `;
+            renderModal("Confirm Action", `<p>${message}</p>`, actions);
+
+            document.getElementById('confirm-ok-btn').onclick = () => {
+                closeModal();
+                onConfirmCallback();
+            };
+        };
+
+        // Expose close/alert to window for use in event handlers (like in renderModal)
+        window.closeModal = closeModal;
+        window.showAlert = showAlert;
+
+        // --- Core Business Logic ---
+
+        const handleSaveEmployee = async (e) => {
+            e.preventDefault();
+            if (!db || !userId) return;
+
+            const form = e.target;
+            const name = form.name.value.trim();
+            const title = form.title.value.trim();
+            const salary = Number(form.salary.value);
+            const startDate = form.startDate.value;
+
+            if (!name || !title || isNaN(salary) || salary <= 0 || !startDate) {
+                showAlert("Please fill out all fields correctly. Salary must be a positive number.");
+                return;
+            }
+
+            try {
+                const employeesCollectionPath = `artifacts/${appId}/users/${userId}/employees`;
+                const employeeData = { name, title, salary, startDate };
+
+                if (editingEmployee && editingEmployee.id) {
+                    // Edit existing employee
+                    const docRef = doc(db, employeesCollectionPath, editingEmployee.id);
+                    await updateDoc(docRef, employeeData);
+                } else {
+                    // Add new employee
+                    await addDoc(collection(db, employeesCollectionPath), {
+                        ...employeeData,
+                        createdAt: serverTimestamp(),
+                    });
+                }
+                error = null;
+                closeModal();
+            } catch (e) {
+                console.error("Error saving employee:", e);
+                error = `Failed to save employee: ${e.message}`;
+                renderUI();
+            }
+        };
+
+        window.handleDeleteEmployee = (id) => {
+            if (!db || !userId) return;
+
+            window.showConfirm("Are you sure you want to delete this employee? This cannot be undone.", async () => {
+                try {
+                    const employeesCollectionPath = `artifacts/${appId}/users/${userId}/employees`;
+                    await deleteDoc(doc(db, employeesCollectionPath, id));
+                    error = null;
+                    renderUI();
+                } catch (e) {
+                    console.error("Error deleting employee:", e);
+                    error = `Failed to delete employee: ${e.message}`;
+                    renderUI();
+                }
+            });
+        };
+
+        window.handleRunPayroll = () => {
+            if (!db || !userId || employees.length === 0) return;
+
+            window.showConfirm(`Are you sure you want to run payroll for ${employees.length} employees? This action cannot be undone.`, async () => {
+                try {
+                    const runDate = new Date().toISOString().split('T')[0]; // YYYY-MM-DD
+                    let totalPayout = 0;
+                    const details = employees.map(emp => {
+                        const monthlySalary = emp.salary / 12;
+                        totalPayout += monthlySalary;
+                        return {
+                            id: emp.id,
+                            empName: emp.name,
+                            monthlySalary: monthlySalary,
+                        };
+                    });
+
+                    const payrollCollectionPath = `artifacts/${appId}/users/${userId}/payroll_history`;
+                    await addDoc(collection(db, payrollCollectionPath), {
+                        runDate: runDate,
+                        totalPayout: totalPayout,
+                        employeeCount: employees.length,
+                        details: details,
+                        createdAt: serverTimestamp(),
+                    });
+                    error = null;
+                    currentPage = 'payroll'; // Switch to history view
+                    renderUI();
+                } catch (e) {
+                    console.error("Error running payroll:", e);
+                    error = `Failed to run payroll: ${e.message}`;
+                    renderUI();
+                }
+            });
+        };
+
+        // --- Rendering Functions ---
+
+        const renderLoading = () => {
+            document.getElementById('app-root').innerHTML = `
+                <div class="flex items-center justify-center min-h-screen bg-gray-100">
+                    <div class="text-center p-8 bg-white rounded-xl shadow-xl">
+                        <svg class="animate-spin h-8 w-8 text-indigo-600 mx-auto mb-4" viewBox="0 0 24 24">
+                            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                        </svg>
+                        <p class="text-gray-600">Connecting to HR Database...</p>
+                        ${error ? `<p class="text-red-500 mt-2">Error: ${error}</p>` : ''}
+                    </div>
+                </div>
+            `;
+        };
+
+        const renderEmployeeTable = () => {
+            if (employees.length === 0) {
+                return '<p class="text-center text-gray-500 py-12 text-lg">No employees added yet. Use the button above to start building your team!</p>';
+            }
+
+            const rows = employees.map(emp => `
+                <tr class="hover:bg-indigo-50 transition duration-100">
+                    <td class="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-900">${emp.name}</td>
+                    <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500">${emp.title}</td>
+                    <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500">${formatCurrency(emp.salary)}</td>
+                    <td class="px-6 py-4 whitespace-nowrap text-sm font-semibold text-indigo-600">${formatCurrency(emp.salary / 12)}</td>
+                    <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500">${emp.startDate}</td>
+                    <td class="px-6 py-4 whitespace-nowrap text-right text-sm font-medium space-x-2">
+                        <button onclick="window.showEmployeeModal('${emp.id}')" class="text-indigo-600 hover:text-indigo-900 p-2 rounded-full hover:bg-indigo-100 transition duration-150" title="Edit">
+                            <i data-lucide="edit" size="16"></i>
+                        </button>
+                        <button onclick="window.handleDeleteEmployee('${emp.id}')" class="text-red-600 hover:text-red-900 p-2 rounded-full hover:bg-red-100 transition duration-150" title="Delete">
+                            <i data-lucide="trash-2" size="16"></i>
+                        </button>
+                    </td>
+                </tr>
+            `).join('');
+
+            return `
+                <div class="overflow-x-auto rounded-xl shadow-2xl border border-gray-200">
+                    <table class="min-w-full divide-y divide-gray-200 bg-white">
+                        <thead class="bg-indigo-50 border-b border-indigo-200">
+                            <tr>
+                                <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Name</th>
+                                <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Title</th>
+                                <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Annual Salary</th>
+                                <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Monthly Payout</th>
+                                <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Start Date</th>
+                                <th class="px-6 py-3 text-right text-xs font-medium text-gray-500 uppercase tracking-wider">Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-gray-100">
+                            ${rows}
+                        </tbody>
+                    </table>
+                </div>
+            `;
+        };
+
+        const renderEmployeesView = () => {
+            const buttonDisabled = employees.length === 0 || isLoading;
+            const runPayrollClasses = buttonDisabled
+                ? 'bg-green-300 cursor-not-allowed'
+                : 'bg-green-600 hover:bg-green-700 shadow-xl hover:shadow-2xl';
+            const addEmployeeClasses = 'bg-indigo-600 hover:bg-indigo-700 shadow-xl hover:shadow-2xl';
+
+            return `
+                <div class="space-y-6">
+                    <div class="flex justify-between items-center pb-4 border-b border-gray-200">
+                        <h2 class="text-3xl font-bold text-gray-800">Employee List (${employees.length})</h2>
+                        <div class="space-x-3">
+                            <button
+                                onclick="window.handleRunPayroll()"
+                                ${buttonDisabled ? 'disabled' : ''}
+                                class="px-8 py-3 font-semibold text-white rounded-full transition duration-300 flex items-center ${runPayrollClasses}"
+                            >
+                                <i data-lucide="wallet" class="w-5 h-5 mr-2"></i> Run Monthly Payroll
+                            </button>
+                            <button
+                                onclick="window.showEmployeeModal()"
+                                class="px-8 py-3 bg-indigo-600 text-white font-semibold rounded-full transition duration-300 flex items-center ${addEmployeeClasses}"
+                            >
+                                <i data-lucide="user-plus" class="w-5 h-5 mr-2"></i> Add Employee
+                            </button>
+                        </div>
+                    </div>
+                    ${renderEmployeeTable()}
+                </div>
+            `;
+        };
+
+        const renderPayrollHistoryView = () => {
+            if (payrollHistory.length === 0) {
+                return `
+                    <div class="space-y-6">
+                        <h2 class="text-3xl font-semibold text-gray-800 pb-4 border-b">Payroll History (0)</h2>
+                        <p class="text-center text-gray-500 py-12 text-lg">No payroll runs have been recorded yet. Run payroll from the Employee List view!</p>
+                    </div>
+                `;
+            }
+
+            const historyItems = payrollHistory.map((run) => {
+                const detailsList = run.details?.map((detail, detailIndex) => `
+                    <li key="${detailIndex}" class="flex justify-between text-sm text-gray-700 bg-gray-100 p-2 rounded-lg">
+                        <span class="font-medium">${detail.empName}</span>
+                        <span class="font-mono text-green-700 font-bold">${formatCurrency(detail.monthlySalary)}</span>
+                    </li>
+                `).join('');
+
+                return `
+                    <div class="bg-white p-6 rounded-2xl shadow-xl hover:shadow-2xl transition duration-300 border border-gray-100">
+                        <div class="flex justify-between items-center border-b border-gray-200 pb-3 mb-3">
+                            <h3 class="text-xl font-bold text-gray-700">Payroll Run: ${new Date(run.runDate).toLocaleDateString()}</h3>
+                            <div class="text-right">
+                                <p class="text-2xl font-extrabold text-green-700">${formatCurrency(run.totalPayout)}</p>
+                                <p class="text-sm text-gray-500">Paid to ${run.employeeCount} Employees</p>
+                            </div>
+                        </div>
+                        <details class="cursor-pointer">
+                            <summary class="text-indigo-600 font-semibold hover:text-indigo-800 transition text-lg">
+                                <i data-lucide="chevron-right" class="inline w-5 h-5 mr-1 align-bottom"></i> View Payment Details (${run.details?.length || 0})
+                            </summary>
+                            <ul class="mt-3 space-y-2 list-none p-0 max-h-48 overflow-y-auto">
+                                ${detailsList}
+                            </ul>
+                        </details>
+                    </div>
+                `;
+            }).join('');
+
+            return `
+                <div class="space-y-6">
+                    <h2 class="text-3xl font-semibold text-gray-800 pb-4 border-b border-gray-200">Payroll History (${payrollHistory.length})</h2>
+                    <div class="space-y-4">
+                        ${historyItems}
+                    </div>
+                </div>
+            `;
+        };
+
+        const renderEmployeeFormModal = (employee) => {
+            editingEmployee = employee;
+            const isEdit = !!employee;
+            const employeeData = employee || { name: '', title: '', salary: '', startDate: new Date().toISOString().split('T')[0] };
+
+            const modalContent = `
+                <form id="employee-form" onsubmit="window.handleSaveEmployee(event)" class="space-y-6">
+                    <input
+                        type="text"
+                        name="name"
+                        placeholder="Full Name"
+                        value="${employeeData.name}"
+                        class="w-full p-3 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500 transition duration-150 shadow-sm"
+                        required
+                    />
+                    <input
+                        type="text"
+                        name="title"
+                        placeholder="Job Title"
+                        value="${employeeData.title}"
+                        class="w-full p-3 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500 transition duration-150 shadow-sm"
+                        required
+                    />
+                    <div class="relative">
+                        <span class="absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400 font-semibold">$</span>
+                        <input
+                            type="number"
+                            name="salary"
+                            placeholder="Annual Salary (USD)"
+                            value="${employeeData.salary}"
+                            class="w-full p-3 pl-8 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500 transition duration-150 shadow-sm"
+                            min="1"
+                            step="1000"
+                            required
+                        />
+                    </div>
+                    
+                    <label class="block text-sm font-medium text-gray-700">
+                        Start Date
+                        <input
+                            type="date"
+                            name="startDate"
+                            value="${employeeData.startDate}"
+                            class="w-full mt-1 p-3 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500 transition duration-150 shadow-sm"
+                            required
+                        />
+                    </label>
+
+                    <div class="flex justify-end space-x-3 pt-4">
+                        <button
+                            type="button"
+                            onclick="window.closeModal()"
+                            class="px-6 py-2 border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-100 transition duration-150 shadow-md"
+                        >
+                            Cancel
+                        </button>
+                        <button
+                            type="submit"
+                            class="px-6 py-2 bg-indigo-600 text-white font-semibold rounded-lg hover:bg-indigo-700 transition duration-150 shadow-lg"
+                        >
+                            ${isEdit ? 'Update Employee' : 'Add Employee'}
+                        </button>
+                    </div>
+                </form>
+            `;
+
+            const modalHtml = `
+                <div id="custom-modal-backdrop" class="fixed inset-0 bg-gray-900 bg-opacity-75 flex items-center justify-center p-4">
+                    <div class="bg-white rounded-xl shadow-2xl w-full max-w-lg p-8 transform transition-all">
+                        <h2 class="text-2xl font-bold mb-6 text-indigo-700">${isEdit ? 'Edit Employee Record' : 'Add New Employee'}</h2>
+                        ${modalContent}
+                    </div>
+                </div>
+            `;
+            document.body.insertAdjacentHTML('beforeend', modalHtml);
+            isModalOpen = true;
+        };
+        window.showEmployeeModal = (employeeId) => {
+            let employee = null;
+            if (employeeId) {
+                employee = employees.find(e => e.id === employeeId);
+            }
+            renderEmployeeFormModal(employee);
+        };
+        window.handleSaveEmployee = handleSaveEmployee;
+
+
+        const renderUI = () => {
+            if (isLoading || !userId) {
+                renderLoading();
+                return;
+            }
+
+            // Don't re-render the main UI if a custom modal is already open
+            if (isModalOpen) {
+                // Rerender icons within the modal if necessary, but don't touch the main root
+                window.lucide.createIcons();
+                return;
+            }
+
+            const root = document.getElementById('app-root');
+            // Updated classes for sleek, modern navigation
+            const employeesActiveClass = currentPage === 'employees' ? 'bg-indigo-600 text-white shadow-md' : 'text-gray-600 hover:bg-indigo-50 hover:text-indigo-700';
+            const payrollActiveClass = currentPage === 'payroll' ? 'bg-indigo-600 text-white shadow-md' : 'text-gray-600 hover:bg-indigo-50 hover:text-indigo-700';
+
+            const content = currentPage === 'employees' ? renderEmployeesView() : renderPayrollHistoryView();
+
+            root.innerHTML = `
+                <div class="min-h-screen bg-gray-100 font-sans">
+                    <!-- Header and Navigation -->
+                    <header class="bg-white shadow-lg sticky top-0 z-10">
+                        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-4 flex justify-between items-center">
+                            <h1 class="text-3xl font-extrabold text-indigo-700">HR/Payroll Dashboard</h1>
+                            <nav class="flex space-x-2 p-1 bg-gray-50 rounded-full shadow-inner">
+                                <button
+                                    onclick="window.setCurrentPage('employees')"
+                                    class="px-5 py-2 rounded-full font-medium transition duration-200 ${employeesActiveClass}"
+                                >
+                                    Employees
+                                </button>
+                                <button
+                                    onclick="window.setCurrentPage('payroll')"
+                                    class="px-5 py-2 rounded-full font-medium transition duration-200 ${payrollActiveClass}"
+                                >
+                                    Payroll History
+                                </button>
+                            </nav>
+                        </div>
+                        <div class="bg-indigo-100 p-2 text-center text-xs font-mono text-indigo-700 border-t border-indigo-200">
+                            <p class="font-semibold">User ID: ${userId}</p>
+                        </div>
+                    </header>
+
+                    <!-- Main Content Area -->
+                    <main class="max-w-7xl mx-auto py-10 sm:px-6 lg:px-8">
+                        ${error ? `
+                            <div class="bg-red-100 border-l-4 border-red-500 text-red-700 p-4 mb-6 rounded-lg shadow-md" role="alert">
+                                <p class="font-bold">Database Error</p>
+                                <p>${error}</p>
+                            </div>
+                        ` : ''}
+                        ${content}
+                    </main>
+                </div>
+            `;
+            // Re-run lucide icon rendering after DOM update
+            window.lucide.createIcons();
+        };
+
+        window.setCurrentPage = (page) => {
+            currentPage = page;
+            renderUI();
+        };
+
+
+        // --- Firebase Initialization and Listeners ---
+
+        const initializeAppAndAuth = async () => {
+            try {
+                const app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+
+                // Log the user in
+                if (initialAuthToken) {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                } else {
+                    await signInAnonymously(auth);
+                }
+
+                onAuthStateChanged(auth, (user) => {
+                    if (user) {
+                        userId = user.uid;
+                        setupFirestoreListeners();
+                    } else {
+                        userId = null;
+                    }
+                    isLoading = false;
+                    renderUI();
+                });
+
+            } catch (e) {
+                console.error("Initialization Error:", e);
+                error = "Failed to initialize Firebase services.";
+                isLoading = false;
+                renderUI();
+            }
+        };
+
+        const setupFirestoreListeners = () => {
+            if (!db || !userId) return;
+
+            // 1. Employee Listener
+            const employeesCollectionPath = `artifacts/${appId}/users/${userId}/employees`;
+            const employeesRef = collection(db, employeesCollectionPath);
+            onSnapshot(employeesRef, (snapshot) => {
+                employees = snapshot.docs.map(doc => ({
+                    id: doc.id,
+                    ...doc.data()
+                })).sort((a, b) => (a.name || "").localeCompare(b.name || ""));
+                error = null;
+                renderUI();
+            }, (e) => {
+                console.error("Employee Snapshot Error:", e);
+                error = "Failed to load employee data.";
+                renderUI();
+            });
+
+            // 2. Payroll History Listener
+            const payrollCollectionPath = `artifacts/${appId}/users/${userId}/payroll_history`;
+            const payrollRef = collection(db, payrollCollectionPath);
+            onSnapshot(payrollRef, (snapshot) => {
+                payrollHistory = snapshot.docs.map(doc => ({
+                    id: doc.id,
+                    ...doc.data(),
+                    runDate: doc.data().runDate // Keep as string for display simplicity
+                })).sort((a, b) => new Date(b.runDate) - new Date(a.runDate));
+                error = null;
+                renderUI();
+            }, (e) => {
+                console.error("Payroll Snapshot Error:", e);
+                error = "Failed to load payroll history.";
+                renderUI();
+            });
+        };
+
+        // --- Start Application ---
+        window.onload = initializeAppAndAuth;
+
+    </script>
+</head>
+<body>
+    <div id="app-root">
+        <!-- Content will be rendered here by JavaScript -->
+    </div>
+</body>
+</html>
